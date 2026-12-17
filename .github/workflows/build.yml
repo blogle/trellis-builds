@@ -1,0 +1,126 @@
+name: build
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream pwilkin/trellis.cpp commit SHA (default: main HEAD)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build pinned upstream TRELLIS server
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      UPSTREAM_REPO: pwilkin/trellis.cpp
+      UPSTREAM_URL: https://github.com/pwilkin/trellis.cpp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve upstream commit
+        id: resolve
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -eu
+          if [ -n "$REF" ]; then
+            if printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$'; then
+              sha="$REF"
+            else
+              sha="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${REF}" | jq -r .sha)"
+              printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'
+            fi
+          else
+            sha="$(git ls-remote "$UPSTREAM_URL" refs/heads/main | cut -f1)"
+            test -n "$sha"
+          fi
+          tag="upstream-${sha}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${UPSTREAM_REPO} ${sha}"
+
+      - name: Skip if release exists
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free runner disk space
+        if: steps.existing.outputs.skip == 'false'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.existing.outputs.skip == 'false'
+
+      - name: Build and export runtime
+        if: steps.existing.outputs.skip == 'false'
+        env:
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -eu
+          mkdir -p out
+          docker buildx build \
+            --build-arg "TRELLIS_COMMIT=${SHA}" \
+            --target dist \
+            --output "type=local,dest=out" \
+            --file Dockerfile \
+            .
+          ls -lh out
+
+      - name: Package release assets
+        if: steps.existing.outputs.skip == 'false'
+        env:
+          SHA: ${{ steps.resolve.outputs.sha }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -eu
+          tar -C out -czf trellis-server-linux-x64-cuda12.tar.gz \
+            trellis-server libggml.so.0 libggml-base.so.0 libggml-cpu.so.0 libggml-cuda.so.0 libgomp.so.1
+          sha256sum trellis-server-linux-x64-cuda12.tar.gz > SHA256SUMS
+          jq -n \
+            --arg upstream "$UPSTREAM_URL" \
+            --arg commit "$SHA" \
+            --arg tag "$TAG" \
+            --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg runner "$ImageOS-$ImageVersion" \
+            '{upstream:$upstream, commit:$commit, release:$tag, built_at:$built, runner:$runner,
+              cuda_architectures:"60-real;61-real;70-real",
+              contents:["trellis-server","libggml.so.0","libggml-base.so.0","libggml-cpu.so.0","libggml-cuda.so.0","libgomp.so.1"]}' \
+            > build.json
+          cat SHA256SUMS
+
+      - name: Publish release
+        if: steps.existing.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -eu
+          gh release create "$TAG" \
+            trellis-server-linux-x64-cuda12.tar.gz \
+            SHA256SUMS \
+            build.json \
+            --title "TRELLIS server @ upstream ${SHA}" \
+            --notes "Binary build of pwilkin/trellis.cpp@${SHA} (MIT) for CUDA 12 (compute 6.0/6.1/7.0). Not a fork: built from the upstream commit exactly. Consumers pin this release tag and the SHA256SUMS digest; see the README." \
+            --verify-tag=false
